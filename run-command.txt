@@ -1,0 +1,3 @@
+docker build -t gemma4-e2b-llamacpp -f Dockerfile.gemma4-e2b .
+
+docker run --rm --name gemma4-e2b -p 8080:8080 gemma4-e2b-llamacpp

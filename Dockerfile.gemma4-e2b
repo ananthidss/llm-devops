@@ -1,0 +1,96 @@
+# =========================
+# Stage 1: Build llama.cpp
+# =========================
+FROM ubuntu:24.04 AS builder
+
+RUN apt-get update && apt-get install -y \
+    git \
+    cmake \
+    build-essential \
+    curl \
+    libcurl4-openssl-dev \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+
+RUN git clone --depth 1 https://github.com/ggml-org/llama.cpp.git .
+
+RUN cmake -B build -S . \
+    -DGGML_NATIVE=OFF \
+    -DLLAMA_CURL=ON \
+    -DBUILD_SHARED_LIBS=OFF \
+    -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build build --config Release -j 4
+
+
+# =========================
+# Stage 2: Download model
+# =========================
+FROM python:3.12-slim AS model-downloader
+
+ARG MODEL_REPO=unsloth/gemma-4-E2B-it-GGUF
+ARG MODEL_PATTERN=*UD-Q4_K_XL.gguf
+
+ENV MODEL_REPO=${MODEL_REPO}
+ENV MODEL_PATTERN=${MODEL_PATTERN}
+
+RUN pip install --no-cache-dir huggingface_hub==0.36.0
+
+RUN python - <<'PY'
+import os
+from huggingface_hub import snapshot_download
+
+repo = os.environ["MODEL_REPO"]
+pattern = os.environ["MODEL_PATTERN"]
+
+snapshot_download(
+    repo_id=repo,
+    allow_patterns=[pattern],
+    local_dir="/models/gemma4-e2b",
+    local_dir_use_symlinks=False
+)
+PY
+
+
+# =========================
+# Stage 3: Runtime image
+# =========================
+FROM ubuntu:24.04 AS runtime
+
+RUN apt-get update && apt-get install -y \
+    curl \
+    ca-certificates \
+    libcurl4 \
+    libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN useradd -m -u 10001 llama
+
+WORKDIR /app
+
+COPY --from=builder /src/build/bin/llama-server /usr/local/bin/llama-server
+COPY --from=model-downloader /models/gemma4-e2b /models/gemma4-e2b
+
+RUN chmod +x /usr/local/bin/llama-server && \
+    chown -R llama:llama /models /app
+
+COPY start.sh /app/start.sh
+
+RUN chmod +x /app/start.sh && chown llama:llama /app/start.sh
+
+USER llama
+
+EXPOSE 8080
+
+ENV MODEL_ALIAS=gemma4-e2b
+ENV MODEL_DIR=/models/gemma4-e2b
+ENV HOST=0.0.0.0
+ENV PORT=8080
+ENV CTX_SIZE=4096
+ENV N_PREDICT=512
+
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
+  CMD curl -f http://localhost:8080/health || exit 1
+
+ENTRYPOINT ["/app/start.sh"]
